@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod extract;
 mod index;
 mod search;
 mod snippet;

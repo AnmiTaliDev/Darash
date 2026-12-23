@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::extract::{Format, extract};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -56,8 +57,13 @@ pub(crate) fn read_text(path: &Path) -> Option<String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
-    if bytes.iter().take(BINARY_PROBE_BYTES).any(|&byte| byte == 0) {
+    let format = Format::of(path);
+    if format == Format::Plain && is_binary(&bytes) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    extract(format, bytes)
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_PROBE_BYTES).any(|&byte| byte == 0)
 }
