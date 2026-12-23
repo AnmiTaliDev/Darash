@@ -33,6 +33,12 @@ impl Fixture {
     }
 }
 
+fn total(index: &Index, query: &str) -> usize {
+    search(index, &Query::parse(query).unwrap(), 1)
+        .unwrap()
+        .total
+}
+
 fn paths(index: &Index, query: &str) -> Vec<String> {
     let query = Query::parse(query).unwrap();
     let results = search(index, &query, 10).unwrap();
@@ -99,7 +105,7 @@ fn returns_single_lines_in_lines_mode() {
 
     let results = search(&index, &query, 10).unwrap();
     let document = index.document(results.hits[0].document).unwrap();
-    let found = snippet(index.root().unwrap(), &document, &query).unwrap();
+    let found = snippet(index.root(), &document, &query).unwrap();
 
     assert_eq!(index.document_count(), 3);
     assert_eq!(found.line, 3);
@@ -121,13 +127,89 @@ fn rejects_foreign_and_truncated_files() {
     let fixture = Fixture::new("invalid", &[("a.txt", b"word")]);
     fixture.index(Mode::Files);
     let output = fixture.directory.join("index");
+    let segment = output.join("segment-0");
 
-    let bytes = fs::read(&output).unwrap();
-    fs::write(&output, &bytes[..bytes.len() - 1]).unwrap();
+    let bytes = fs::read(&segment).unwrap();
+    fs::write(&segment, &bytes[..bytes.len() - 1]).unwrap();
     assert!(matches!(Index::open(&output), Err(Error::Corrupt)));
 
-    fs::write(&output, b"not an index").unwrap();
+    fs::write(output.join("manifest"), b"not an index").unwrap();
     assert!(matches!(Index::open(&output), Err(Error::NotAnIndex)));
+}
+
+#[test]
+fn does_not_overwrite_unrelated_files_or_directories() {
+    let fixture = Fixture::new("unrelated", &[("a.txt", b"word")]);
+    let data = fixture.directory.join("data");
+    let file = fixture.directory.join("notes");
+    fs::write(&file, "keep me").unwrap();
+
+    for output in [&file, &data] {
+        let result = build(&data, output, Mode::Files, false);
+        assert!(matches!(result, Err(Error::NotAnIndex)));
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+}
+
+#[test]
+fn skips_its_own_directory_inside_the_root() {
+    let fixture = Fixture::new("inside", &[("a.txt", b"word")]);
+    let data = fixture.directory.join("data");
+    let output = data.join("index");
+    build(&data, &output, Mode::Files, false).unwrap();
+
+    let stats = build(&data, &output, Mode::Files, false).unwrap();
+
+    assert_eq!((stats.files, stats.reused, stats.skipped), (1, 1, 0));
+}
+
+#[test]
+fn adds_small_changes_as_segments_and_merges_them() {
+    let names: Vec<String> = (0..40).map(|number| format!("{number}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), "common base".as_bytes()))
+        .collect();
+    let fixture = Fixture::new("segments", &files);
+    let data = fixture.directory.join("data");
+    let output = fixture.directory.join("index");
+    assert_eq!(fixture.rebuild(Mode::Files).segments, 1);
+    let first = fs::read(output.join("segment-0")).unwrap();
+
+    fs::write(data.join("0.txt"), "common edited text").unwrap();
+    let stats = fixture.rebuild(Mode::Files);
+
+    assert_eq!((stats.segments, stats.reused, stats.documents), (2, 39, 40));
+    assert_eq!(fs::read(output.join("segment-0")).unwrap(), first);
+    let index = Index::open(&output).unwrap();
+    assert_eq!(total(&index, "common"), 40);
+    assert_eq!(total(&index, "base"), 39);
+    assert_eq!(total(&index, "\"common edited\""), 1);
+
+    for number in 1..40 {
+        fs::write(data.join(format!("{number}.txt")), "common rewritten file").unwrap();
+        assert!(fixture.rebuild(Mode::Files).segments <= 7);
+    }
+    let index = Index::open(&output).unwrap();
+    assert_eq!(total(&index, "common"), 40);
+    assert_eq!(total(&index, "base"), 0);
+    assert_eq!(total(&index, "\"common rewritten file\""), 39);
+}
+
+#[test]
+fn remembers_unsupported_files() {
+    let fixture = Fixture::new("remembered", &[("a.bin", b"\0"), ("b.txt", b"word")]);
+    fixture.rebuild(Mode::Files);
+    let manifest = fixture.directory.join("index").join("manifest");
+    let written = fs::metadata(&manifest).unwrap().modified().unwrap();
+
+    let stats = fixture.rebuild(Mode::Files);
+
+    assert_eq!((stats.files, stats.reused, stats.skipped), (1, 1, 1));
+    assert_eq!(
+        fs::metadata(&manifest).unwrap().modified().unwrap(),
+        written
+    );
 }
 
 #[test]
@@ -164,7 +246,9 @@ fn reuses_unchanged_files() {
 
     let index = Index::open(&fixture.directory.join("index")).unwrap();
     assert_eq!(paths(&index, "\"alpha changed\""), ["a.txt"]);
-    assert_eq!(paths(&index, "shared"), ["b.txt", "c.txt"]);
+    let mut shared = paths(&index, "shared");
+    shared.sort();
+    assert_eq!(shared, ["b.txt", "c.txt"]);
     assert_eq!(paths(&index, "\"gamma shared\""), ["c.txt"]);
     assert!(paths(&index, "one").is_empty());
 

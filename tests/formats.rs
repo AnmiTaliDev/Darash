@@ -52,7 +52,7 @@ fn finds_text_inside_documents() {
             assert_eq!(results.total, 1, "{name}");
             let document = index.document(results.hits[0].document).unwrap();
             assert_eq!(document.path, name);
-            let found = snippet(index.root().unwrap(), &document, &query).unwrap();
+            let found = snippet(index.root(), &document, &query).unwrap();
             assert!(found.text.to_lowercase().contains(word), "{name}");
         }
     }
