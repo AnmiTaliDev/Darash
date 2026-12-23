@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod format;
+mod manifest;
 mod read;
-mod reuse;
-mod write;
+mod segment;
+mod update;
+mod writer;
 
+pub(crate) use read::Part;
 pub use read::{Document, Index};
-pub(crate) use read::{Posting, take_positions};
-pub use write::{BuildStats, build};
+pub(crate) use segment::{Posting, Segment, take_positions};
+pub use update::{BuildStats, build};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
