@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub(crate) const MAGIC: [u8; 4] = *b"DRSH";
-pub(crate) const VERSION: u32 = 2;
-pub(crate) const HEADER_BYTES: usize = 52;
-pub(crate) const FILE_RECORD_BYTES: usize = 28;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use crate::Error;
+
+pub(crate) const MANIFEST_MAGIC: [u8; 4] = *b"DRSH";
+pub(crate) const SEGMENT_MAGIC: [u8; 4] = *b"DSEG";
+pub(crate) const VERSION: u32 = 3;
+pub(crate) const HEADER_BYTES: usize = 44;
+pub(crate) const FILE_RECORD_BYTES: usize = 32;
 pub(crate) const DOC_RECORD_BYTES: usize = 24;
 pub(crate) const TERM_RECORD_BYTES: usize = 40;
 
@@ -13,6 +20,20 @@ pub(crate) fn put_u32(output: &mut Vec<u8>, value: u32) {
 
 pub(crate) fn put_u64(output: &mut Vec<u8>, value: u64) {
     output.extend_from_slice(&value.to_le_bytes());
+}
+
+pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, Error> {
+    let part = bytes.get(at..at + 4).ok_or(Error::Corrupt)?;
+    Ok(u32::from_le_bytes(
+        part.try_into().map_err(|_| Error::Corrupt)?,
+    ))
+}
+
+pub(crate) fn u64_at(bytes: &[u8], at: usize) -> Result<u64, Error> {
+    let part = bytes.get(at..at + 8).ok_or(Error::Corrupt)?;
+    Ok(u64::from_le_bytes(
+        part.try_into().map_err(|_| Error::Corrupt)?,
+    ))
 }
 
 pub(crate) fn put_varint(output: &mut Vec<u8>, mut value: u32) {
@@ -34,6 +55,25 @@ pub(crate) fn take_varint(input: &mut &[u8]) -> Option<u32> {
         }
     }
     None
+}
+
+pub(crate) fn write_atomically(output: &Path, sections: &[&[u8]]) -> Result<(), Error> {
+    let mut temporary = output.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+
+    let file = File::create(&temporary).map_err(|source| Error::io(&temporary, source))?;
+    let mut writer = BufWriter::new(file);
+    let written = sections
+        .iter()
+        .try_for_each(|section| writer.write_all(section))
+        .and_then(|()| writer.flush())
+        .and_then(|()| fs::rename(&temporary, output));
+    if let Err(source) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(Error::io(output, source));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
