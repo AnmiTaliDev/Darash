@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 
-use crate::index::{Posting, take_positions};
+use crate::index::{Part, Posting, Segment, take_positions};
 use crate::tokenize::{normalize, tokens};
 use crate::{Error, Index};
 
@@ -103,13 +104,22 @@ fn word_terms(word: &str) -> Vec<Term> {
     terms
 }
 
-fn term_postings(index: &Index, matching: std::ops::Range<usize>) -> Result<Vec<Posting>, Error> {
-    if matching.len() == 1 {
-        return index.postings(matching.start);
-    }
+fn term_postings(part: &Part, term: &Term) -> Result<Vec<Posting>, Error> {
+    let segment = &part.segment;
+    let matching = segment.matching_terms(&term.text, term.prefix)?;
+    let mut list = if matching.len() == 1 {
+        segment.postings(matching.start)?
+    } else {
+        merged_postings(segment, matching)?
+    };
+    list.retain(|posting| part.is_live(posting.document));
+    Ok(list)
+}
+
+fn merged_postings(segment: &Segment, matching: Range<usize>) -> Result<Vec<Posting>, Error> {
     let mut merged: FxHashMap<u32, u32> = FxHashMap::default();
     for term in matching {
-        for posting in index.postings(term)? {
+        for posting in segment.postings(term)? {
             let total = merged.entry(posting.document).or_default();
             *total = total.saturating_add(posting.frequency);
         }
@@ -130,7 +140,7 @@ fn document_of(posting: &Posting) -> u32 {
 }
 
 fn term_positions(
-    index: &Index,
+    segment: &Segment,
     term: &Term,
     candidates: &[Hit],
 ) -> Result<FxHashMap<u32, Vec<u32>>, Error> {
@@ -138,9 +148,9 @@ fn term_positions(
     for hit in candidates {
         found.insert(hit.document, Vec::new());
     }
-    for number in index.matching_terms(&term.text, term.prefix)? {
-        let mut bytes = index.positions(number)?;
-        for posting in index.postings(number)? {
+    for number in segment.matching_terms(&term.text, term.prefix)? {
+        let mut bytes = segment.positions(number)?;
+        for posting in segment.postings(number)? {
             let positions = take_positions(&mut bytes, posting.frequency)?;
             if let Some(all) = found.get_mut(&posting.document) {
                 all.extend(positions);
@@ -154,14 +164,14 @@ fn term_positions(
 }
 
 fn keep_phrase(
-    index: &Index,
+    segment: &Segment,
     query: &Query,
     phrase: &[usize],
     hits: &mut Vec<Hit>,
 ) -> Result<(), Error> {
     let mut positions = Vec::with_capacity(phrase.len());
     for &term in phrase {
-        positions.push(term_positions(index, &query.terms[term], hits)?);
+        positions.push(term_positions(segment, &query.terms[term], hits)?);
     }
     hits.retain(|hit| is_adjacent(&positions, hit.document));
     Ok(())
@@ -193,50 +203,34 @@ fn best_first(a: &Hit, b: &Hit) -> Ordering {
 }
 
 pub fn search(index: &Index, query: &Query, limit: usize) -> Result<Results, Error> {
-    let mut lists = Vec::with_capacity(query.terms.len());
-    for term in &query.terms {
-        let matching = index.matching_terms(&term.text, term.prefix)?;
-        lists.push(term_postings(index, matching)?);
+    let mut lists = Vec::with_capacity(index.parts().len());
+    let mut frequencies = vec![0; query.terms.len()];
+    for part in index.parts() {
+        let mut found = Vec::with_capacity(query.terms.len());
+        for (term, frequency) in query.terms.iter().zip(&mut frequencies) {
+            let list = term_postings(part, term)?;
+            *frequency += list.len();
+            found.push(list);
+        }
+        lists.push(found);
     }
-    lists.sort_unstable_by_key(Vec::len);
-
-    let Some((shortest, others)) = lists.split_first() else {
-        return Err(Error::EmptyQuery);
-    };
-    let weights: Vec<f32> = lists
+    let documents = index.document_count();
+    let weights: Vec<f32> = frequencies
         .iter()
-        .map(|list| inverse_document_frequency(index.document_count(), list.len()))
+        .map(|&matching| inverse_document_frequency(documents, matching))
         .collect();
     let average = index.average_tokens();
-    let mut cursors = vec![0; others.len()];
+
     let mut hits = Vec::new();
-
-    'candidates: for &Posting {
-        document,
-        frequency,
-    } in shortest
-    {
-        let length = index.document(document)?.tokens as f32;
-        let norm = K1 * (1.0 - B + B * length / average);
-        let mut score = weight(weights[0], frequency, norm);
-        for (number, list) in others.iter().enumerate() {
-            let rest = &list[cursors[number]..];
-            match rest.binary_search_by_key(&document, document_of) {
-                Ok(found) => {
-                    cursors[number] += found;
-                    score += weight(weights[number + 1], rest[found].frequency, norm);
-                }
-                Err(next) => {
-                    cursors[number] += next;
-                    continue 'candidates;
-                }
-            }
+    for (part, found) in index.parts().iter().zip(&lists) {
+        let mut matches = intersect(part, found, &weights, average)?;
+        for phrase in &query.phrases {
+            keep_phrase(&part.segment, query, phrase, &mut matches)?;
         }
-        hits.push(Hit { document, score });
-    }
-
-    for phrase in &query.phrases {
-        keep_phrase(index, query, phrase, &mut hits)?;
+        hits.extend(matches.into_iter().map(|hit| Hit {
+            document: part.base + hit.document,
+            ..hit
+        }));
     }
 
     let total = hits.len();
@@ -246,6 +240,46 @@ pub fn search(index: &Index, query: &Query, limit: usize) -> Result<Results, Err
     }
     hits.sort_unstable_by(best_first);
     Ok(Results { hits, total })
+}
+
+fn intersect(
+    part: &Part,
+    lists: &[Vec<Posting>],
+    weights: &[f32],
+    average: f32,
+) -> Result<Vec<Hit>, Error> {
+    let mut order: Vec<usize> = (0..lists.len()).collect();
+    order.sort_unstable_by_key(|&term| lists[term].len());
+    let Some((&shortest, others)) = order.split_first() else {
+        return Ok(Vec::new());
+    };
+    let mut cursors = vec![0; others.len()];
+    let mut hits = Vec::new();
+
+    'candidates: for &Posting {
+        document,
+        frequency,
+    } in &lists[shortest]
+    {
+        let length = part.segment.document(document)?.tokens as f32;
+        let norm = K1 * (1.0 - B + B * length / average);
+        let mut score = weight(weights[shortest], frequency, norm);
+        for (&term, cursor) in others.iter().zip(&mut cursors) {
+            let rest = &lists[term][*cursor..];
+            match rest.binary_search_by_key(&document, document_of) {
+                Ok(found) => {
+                    *cursor += found;
+                    score += weight(weights[term], rest[found].frequency, norm);
+                }
+                Err(next) => {
+                    *cursor += next;
+                    continue 'candidates;
+                }
+            }
+        }
+        hits.push(Hit { document, score });
+    }
+    Ok(hits)
 }
 
 fn weight(inverse_frequency: f32, frequency: u32, norm: f32) -> f32 {
