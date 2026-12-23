@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-const HIDDEN_ELEMENTS: [&str; 4] = ["script", "style", "w:instrtext", "w:deltext"];
+const HIDDEN_ELEMENTS: [&str; 3] = ["script", "style", "mc:fallback"];
 
 const LINE_ELEMENTS: [&str; 22] = [
     "p",
@@ -27,7 +27,17 @@ const LINE_ELEMENTS: [&str; 22] = [
     "table:table-row",
 ];
 
-const SPACE_ELEMENTS: [&str; 5] = ["td", "th", "w:tab", "text:tab", "text:s"];
+const SPACE_ELEMENTS: [&str; 7] = [
+    "td",
+    "th",
+    "w:tab",
+    "w:rt",
+    "w:nobreakhyphen",
+    "text:tab",
+    "text:s",
+];
+
+const WORD_TEXT_TAGS: [&str; 2] = ["<w:t", "<m:t"];
 
 const MAX_ENTITY_BYTES: usize = 10;
 
@@ -40,6 +50,31 @@ pub(crate) fn text(source: &str) -> String {
     }
     push_decoded(rest, &mut output);
     output
+}
+
+pub(crate) fn word_text(source: &str) -> String {
+    let mut output = String::new();
+    let mut rest = source;
+    let mut inside = false;
+    while let Some(open) = rest.find('<') {
+        if inside {
+            push_decoded(&rest[..open], &mut output);
+        }
+        let tag = &rest[open..];
+        inside = opens_word_text(tag);
+        rest = skip_tag(tag, &mut output);
+    }
+    output
+}
+
+fn opens_word_text(tag: &str) -> bool {
+    let element = &tag[..tag_end(tag)];
+    !element.ends_with("/>")
+        && WORD_TEXT_TAGS.iter().any(|start| {
+            element
+                .strip_prefix(start)
+                .is_some_and(|rest| rest.starts_with(|c: char| c == '>' || c.is_ascii_whitespace()))
+        })
 }
 
 fn after<'a>(source: &'a str, marker: &str) -> &'a str {
@@ -166,6 +201,16 @@ mod tests {
     fn strips_tags_scripts_and_comments() {
         let source = "<p>Fish &amp; <b>ch</b>ips</p><script>var a = '<p>';</script><!-- x -->done";
         assert_eq!(text(source), "\nFish & chips\ndone");
+    }
+
+    #[test]
+    fn takes_word_text_only_from_text_elements() {
+        let source = concat!(
+            "<w:p><wp:posOffset>2286000</wp:posOffset>\n  <w:r><w:t>cons</w:t></w:r>\n  ",
+            "<w:r><w:t xml:space=\"preserve\">ectetur </w:t></w:r><w:instrText>PAGE</w:instrText>",
+            "<mc:Fallback><w:t>copy</w:t></mc:Fallback><w:delText>gone</w:delText></w:p>",
+        );
+        assert_eq!(word_text(source), "\nconsectetur \n");
     }
 
     #[test]
