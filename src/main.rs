@@ -39,7 +39,12 @@ fn run() -> Result<ExitCode, Failure> {
     match cli::parse(lexopt::Parser::from_env())? {
         Command::Help => writeln!(io::stdout(), "{}", cli::USAGE)?,
         Command::Version => writeln!(io::stdout(), "darash {}", env!("CARGO_PKG_VERSION"))?,
-        Command::Index { root, output, mode } => run_index(&root, &output, mode)?,
+        Command::Index {
+            root,
+            output,
+            mode,
+            full,
+        } => run_index(&root, &output, mode, full)?,
         Command::Search {
             query,
             index,
@@ -49,13 +54,14 @@ fn run() -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_index(root: &Path, output: &Path, mode: Mode) -> Result<(), Failure> {
+fn run_index(root: &Path, output: &Path, mode: Mode, full: bool) -> Result<(), Failure> {
     let started = Instant::now();
-    let stats = build(root, output, mode)?;
+    let stats = build(root, output, mode, full)?;
     writeln!(
         io::stdout(),
-        "indexed {} files, {} documents, {} terms, {} skipped in {:.2?}",
+        "indexed {} files ({} unchanged), {} documents, {} terms, {} skipped in {:.2?}",
         stats.files,
+        stats.reused,
         stats.documents,
         stats.terms,
         stats.skipped,

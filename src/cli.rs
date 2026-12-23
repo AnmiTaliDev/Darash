@@ -7,22 +7,24 @@ use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
 Usage:
-  darash index <DIR> [-o FILE] [--lines]
+  darash index <DIR> [-o FILE] [--lines] [--full]
   darash search <QUERY>... [-i FILE] [-n COUNT]
 
 Commands:
   index     Build an index of the text files in DIR
-  search    Print documents that contain every query term
+  search    Print documents that contain every query term and phrase
 
 Options:
   -o, --output FILE   Index file to write (default: .darash.idx)
   -i, --index FILE    Index file to read (default: .darash.idx)
   -l, --lines         Treat every line as a separate document
+  -f, --full          Ignore the existing index and read every file
   -n, --limit COUNT   Maximum number of results (default: 10)
   -h, --help          Print help
   -V, --version       Print version
 
-A term that ends with * matches by prefix.";
+A term that ends with * matches by prefix. Words in double quotes must be
+adjacent and in order.";
 
 const DEFAULT_INDEX: &str = ".darash.idx";
 const DEFAULT_LIMIT: usize = 10;
@@ -34,6 +36,7 @@ pub enum Command {
         root: PathBuf,
         output: PathBuf,
         mode: Mode,
+        full: bool,
     },
     Search {
         query: String,
@@ -56,17 +59,24 @@ fn parse_index(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
     let mut root = None;
     let mut output = PathBuf::from(DEFAULT_INDEX);
     let mut mode = Mode::Files;
+    let mut full = false;
     while let Some(argument) = parser.next()? {
         match argument {
             Short('o') | Long("output") => output = parser.value()?.into(),
             Short('l') | Long("lines") => mode = Mode::Lines,
+            Short('f') | Long("full") => full = true,
             Short('h') | Long("help") => return Ok(Command::Help),
             Value(value) if root.is_none() => root = Some(PathBuf::from(value)),
             _ => return Err(argument.unexpected()),
         }
     }
     let root = root.ok_or("missing directory to index")?;
-    Ok(Command::Index { root, output, mode })
+    Ok(Command::Index {
+        root,
+        output,
+        mode,
+        full,
+    })
 }
 
 fn parse_search(mut parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
