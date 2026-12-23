@@ -59,11 +59,11 @@ fn run_index(root: &Path, output: &Path, mode: Mode, full: bool) -> Result<(), F
     let stats = build(root, output, mode, full)?;
     writeln!(
         io::stdout(),
-        "indexed {} files ({} unchanged), {} documents, {} terms, {} skipped in {:.2?}",
+        "indexed {} files ({} unchanged), {} documents, {} segments, {} skipped in {:.2?}",
         stats.files,
         stats.reused,
         stats.documents,
-        stats.terms,
+        stats.segments,
         stats.skipped,
         started.elapsed()
     )?;
@@ -77,7 +77,7 @@ fn run_search(query: &str, index: &Path, limit: usize) -> Result<ExitCode, Failu
     let results = search(&index, &query, limit)?;
     let elapsed = started.elapsed();
 
-    let root = index.root()?;
+    let root = index.root();
     let mut out = BufWriter::new(io::stdout().lock());
     for hit in &results.hits {
         let document = index.document(hit.document)?;

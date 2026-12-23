@@ -7,16 +7,16 @@ use lexopt::prelude::*;
 
 pub const USAGE: &str = "\
 Usage:
-  darash index <DIR> [-o FILE] [--lines] [--full]
-  darash search <QUERY>... [-i FILE] [-n COUNT]
+  darash index <DIR> [-o DIR] [--lines] [--full]
+  darash search <QUERY>... [-i DIR] [-n COUNT]
 
 Commands:
   index     Build an index of the text files in DIR
   search    Print documents that contain every query term and phrase
 
 Options:
-  -o, --output FILE   Index file to write (default: .darash.idx)
-  -i, --index FILE    Index file to read (default: .darash.idx)
+  -o, --output DIR    Index directory to write (default: .darash.idx)
+  -i, --index DIR     Index directory to read (default: .darash.idx)
   -l, --lines         Treat every line as a separate document
   -f, --full          Ignore the existing index and read every file
   -n, --limit COUNT   Maximum number of results (default: 10)
