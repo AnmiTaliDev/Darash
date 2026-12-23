@@ -6,7 +6,7 @@ Local full-text search engine for directories of code, notes, logs and documents
 
 ## Dependencies
 
-- Rust 1.88 or newer
+- Rust 1.89 or newer
 - Crates: `memmap2`, `rayon`, `rustc-hash`, `lexopt`
 
 ## Build
@@ -34,9 +34,7 @@ darash search timeout -i logs.idx
 
 `search` prints documents that contain every term, ordered by BM25 score. A term that ends with `*` matches by prefix. Words in double quotes must be adjacent and in order.
 
-Running `index` again reads only files whose size or modification time changed. The index file is still rewritten in full, so this saves time mostly on formats that are slow to extract, such as PDF. `--full` reads every file.
-
-Exit status is 0 when there are matches, 1 when there are none and 2 on error.
+The index is a directory. Running `index` again reads only files whose size or modification time changed, and writes them to a new segment. Small segments are merged as they accumulate. `--full` reads every file and writes one segment.
 
 ## Formats
 
@@ -57,6 +55,7 @@ Line numbers for documents refer to the extracted text.
 - Encrypted PDF files are not indexed. Scanned pages are not recognized. PDF streams must be uncompressed or use FlateDecode. Fonts without a Unicode map or standard glyph names can produce wrong text.
 - `.gitignore` is not read.
 - A file changed without a change of size and modification time is not read again. Use `--full`.
+- A change to any line of a file indexes the whole file again.
 - Words are sequences of letters and digits. Text without spaces between words, such as Chinese or Japanese, is not segmented.
 
 ## Links
