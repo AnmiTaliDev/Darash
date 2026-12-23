@@ -15,7 +15,13 @@ pub(crate) struct Listing {
     pub skipped: usize,
 }
 
-pub(crate) fn list_files(root: &Path) -> Result<Listing, Error> {
+pub(crate) enum Content {
+    Text(String),
+    Unsupported,
+    Unreadable,
+}
+
+pub(crate) fn list_files(root: &Path, excluded: &Path) -> Result<Listing, Error> {
     let mut listing = Listing {
         files: Vec::new(),
         skipped: 0,
@@ -23,7 +29,7 @@ pub(crate) fn list_files(root: &Path) -> Result<Listing, Error> {
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         match read_entries(&directory) {
-            Ok(entries) => add_entries(entries, &mut pending, &mut listing),
+            Ok(entries) => add_entries(entries, excluded, &mut pending, &mut listing),
             Err(source) if directory == root => return Err(Error::io(root, source)),
             Err(_) => listing.skipped += 1,
         }
@@ -36,13 +42,22 @@ fn read_entries(directory: &Path) -> io::Result<Vec<DirEntry>> {
     fs::read_dir(directory)?.collect()
 }
 
-fn add_entries(entries: Vec<DirEntry>, pending: &mut Vec<PathBuf>, listing: &mut Listing) {
+fn add_entries(
+    entries: Vec<DirEntry>,
+    excluded: &Path,
+    pending: &mut Vec<PathBuf>,
+    listing: &mut Listing,
+) {
     for entry in entries {
         if entry.file_name().as_encoded_bytes().starts_with(b".") {
             continue;
         }
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+            Ok(kind) if kind.is_dir() => {
+                if entry.path() != excluded {
+                    pending.push(entry.path());
+                }
+            }
             Ok(kind) if kind.is_file() => listing.files.push(entry.path()),
             Ok(_) => {}
             Err(_) => listing.skipped += 1,
@@ -50,18 +65,21 @@ fn add_entries(entries: Vec<DirEntry>, pending: &mut Vec<PathBuf>, listing: &mut
     }
 }
 
-pub(crate) fn read_text(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+pub(crate) fn read_text(path: &Path) -> Content {
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    let read =
+        File::open(path).and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
+    if read.is_err() {
+        return Content::Unreadable;
+    }
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
+        return Content::Unsupported;
     }
     let format = Format::of(path);
     if format == Format::Plain && is_binary(&bytes) {
-        return None;
+        return Content::Unsupported;
     }
-    extract(format, bytes)
+    extract(format, bytes).map_or(Content::Unsupported, Content::Text)
 }
 
 fn is_binary(bytes: &[u8]) -> bool {

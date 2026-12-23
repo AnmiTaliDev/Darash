@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::extract::Format;
-use crate::source::read_text;
+use crate::source::{Content, read_text};
 use crate::tokenize::{normalize, tokens};
 use crate::{Document, Query};
 
@@ -28,7 +28,7 @@ pub fn snippet(root: &Path, document: &Document<'_>, query: &Query) -> Option<Sn
             text: excerpt(&line, at),
         });
     }
-    let text = read_text(&path)?;
+    let text = text_of(&path)?;
     first_line(&text, query, find_phrase).or_else(|| first_line(&text, query, find_term))
 }
 
@@ -48,9 +48,16 @@ fn first_line(
     None
 }
 
+fn text_of(path: &Path) -> Option<String> {
+    match read_text(path) {
+        Content::Text(text) => Some(text),
+        Content::Unsupported | Content::Unreadable => None,
+    }
+}
+
 fn read_line(path: &Path, document: &Document<'_>) -> Option<String> {
     if Format::of(path) != Format::Plain {
-        let text = read_text(path)?;
+        let text = text_of(path)?;
         let start = usize::try_from(document.offset).ok()?;
         let end = start.checked_add(document.bytes as usize)?;
         return text.get(start..end).map(str::to_owned);
