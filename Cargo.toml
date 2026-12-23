@@ -2,7 +2,7 @@
 name = "darash"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["AnmiTaliDev"]
 description = "Local full-text search engine for directories of text files and documents"
 license = "AGPL-3.0-only"
