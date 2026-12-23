@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use rustc_hash::FxHashMap;
 
+use crate::index::{Posting, take_positions};
 use crate::tokenize::{normalize, tokens};
 use crate::{Error, Index};
 
@@ -16,9 +17,20 @@ pub(crate) struct Term {
     pub prefix: bool,
 }
 
+impl Term {
+    pub fn matches(&self, normalized: &str) -> bool {
+        if self.prefix {
+            normalized.starts_with(&self.text)
+        } else {
+            normalized == self.text
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Query {
     pub(crate) terms: Vec<Term>,
+    pub(crate) phrases: Vec<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -35,45 +47,137 @@ pub struct Results {
 
 impl Query {
     pub fn parse(input: &str) -> Result<Self, Error> {
-        let mut terms: Vec<Term> = Vec::new();
-        for word in input.split_whitespace() {
-            add_word(word, &mut terms);
+        let mut query = Self {
+            terms: Vec::new(),
+            phrases: Vec::new(),
+        };
+        for (number, part) in input.split('"').enumerate() {
+            if number % 2 == 1 {
+                query.add_phrase(part);
+                continue;
+            }
+            for word in part.split_whitespace() {
+                for term in word_terms(word) {
+                    query.add_term(term);
+                }
+            }
         }
-        if terms.is_empty() {
+        if query.terms.is_empty() {
             return Err(Error::EmptyQuery);
         }
-        Ok(Self { terms })
+        Ok(query)
+    }
+
+    fn add_term(&mut self, term: Term) -> usize {
+        match self.terms.iter().position(|known| *known == term) {
+            Some(found) => found,
+            None => {
+                self.terms.push(term);
+                self.terms.len() - 1
+            }
+        }
+    }
+
+    fn add_phrase(&mut self, text: &str) {
+        let mut phrase = Vec::new();
+        for word in text.split_whitespace() {
+            for term in word_terms(word) {
+                phrase.push(self.add_term(term));
+            }
+        }
+        if phrase.len() > 1 {
+            self.phrases.push(phrase);
+        }
     }
 }
 
-fn add_word(word: &str, terms: &mut Vec<Term>) {
+fn word_terms(word: &str) -> Vec<Term> {
+    let mut terms = Vec::new();
     let mut parts = tokens(word).peekable();
     while let Some(part) = parts.next() {
         let mut text = String::new();
         normalize(part, &mut text);
         let prefix = parts.peek().is_none() && word.ends_with('*');
-        let term = Term { text, prefix };
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
+        terms.push(Term { text, prefix });
     }
+    terms
 }
 
-fn term_postings(index: &Index, term: &Term) -> Result<Vec<(u32, u32)>, Error> {
-    let matching = index.matching_terms(&term.text, term.prefix)?;
+fn term_postings(index: &Index, matching: std::ops::Range<usize>) -> Result<Vec<Posting>, Error> {
     if matching.len() == 1 {
         return index.postings(matching.start);
     }
     let mut merged: FxHashMap<u32, u32> = FxHashMap::default();
-    for position in matching {
-        for (document, frequency) in index.postings(position)? {
-            let total = merged.entry(document).or_default();
-            *total = total.saturating_add(frequency);
+    for term in matching {
+        for posting in index.postings(term)? {
+            let total = merged.entry(posting.document).or_default();
+            *total = total.saturating_add(posting.frequency);
         }
     }
-    let mut list: Vec<(u32, u32)> = merged.into_iter().collect();
-    list.sort_unstable();
+    let mut list: Vec<Posting> = merged
+        .into_iter()
+        .map(|(document, frequency)| Posting {
+            document,
+            frequency,
+        })
+        .collect();
+    list.sort_unstable_by_key(document_of);
     Ok(list)
+}
+
+fn document_of(posting: &Posting) -> u32 {
+    posting.document
+}
+
+fn term_positions(
+    index: &Index,
+    term: &Term,
+    candidates: &[Hit],
+) -> Result<FxHashMap<u32, Vec<u32>>, Error> {
+    let mut found: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for hit in candidates {
+        found.insert(hit.document, Vec::new());
+    }
+    for number in index.matching_terms(&term.text, term.prefix)? {
+        let mut bytes = index.positions(number)?;
+        for posting in index.postings(number)? {
+            let positions = take_positions(&mut bytes, posting.frequency)?;
+            if let Some(all) = found.get_mut(&posting.document) {
+                all.extend(positions);
+            }
+        }
+    }
+    for positions in found.values_mut() {
+        positions.sort_unstable();
+    }
+    Ok(found)
+}
+
+fn keep_phrase(
+    index: &Index,
+    query: &Query,
+    phrase: &[usize],
+    hits: &mut Vec<Hit>,
+) -> Result<(), Error> {
+    let mut positions = Vec::with_capacity(phrase.len());
+    for &term in phrase {
+        positions.push(term_positions(index, &query.terms[term], hits)?);
+    }
+    hits.retain(|hit| is_adjacent(&positions, hit.document));
+    Ok(())
+}
+
+fn is_adjacent(positions: &[FxHashMap<u32, Vec<u32>>], document: u32) -> bool {
+    let Some((first, rest)) = positions.split_first() else {
+        return false;
+    };
+    first[&document].iter().any(|&start| {
+        rest.iter().enumerate().all(|(offset, term)| {
+            term[&document]
+                .binary_search(&start.saturating_add(offset as u32 + 1))
+                .is_ok()
+        })
+    })
 }
 
 fn inverse_document_frequency(documents: u32, matching: usize) -> f32 {
@@ -91,7 +195,8 @@ fn best_first(a: &Hit, b: &Hit) -> Ordering {
 pub fn search(index: &Index, query: &Query, limit: usize) -> Result<Results, Error> {
     let mut lists = Vec::with_capacity(query.terms.len());
     for term in &query.terms {
-        lists.push(term_postings(index, term)?);
+        let matching = index.matching_terms(&term.text, term.prefix)?;
+        lists.push(term_postings(index, matching)?);
     }
     lists.sort_unstable_by_key(Vec::len);
 
@@ -106,16 +211,20 @@ pub fn search(index: &Index, query: &Query, limit: usize) -> Result<Results, Err
     let mut cursors = vec![0; others.len()];
     let mut hits = Vec::new();
 
-    'candidates: for &(document, frequency) in shortest {
+    'candidates: for &Posting {
+        document,
+        frequency,
+    } in shortest
+    {
         let length = index.document(document)?.tokens as f32;
         let norm = K1 * (1.0 - B + B * length / average);
         let mut score = weight(weights[0], frequency, norm);
         for (number, list) in others.iter().enumerate() {
             let rest = &list[cursors[number]..];
-            match rest.binary_search_by_key(&document, |posting| posting.0) {
+            match rest.binary_search_by_key(&document, document_of) {
                 Ok(found) => {
                     cursors[number] += found;
-                    score += weight(weights[number + 1], rest[found].1, norm);
+                    score += weight(weights[number + 1], rest[found].frequency, norm);
                 }
                 Err(next) => {
                     cursors[number] += next;
@@ -124,6 +233,10 @@ pub fn search(index: &Index, query: &Query, limit: usize) -> Result<Results, Err
             }
         }
         hits.push(Hit { document, score });
+    }
+
+    for phrase in &query.phrases {
+        keep_phrase(index, query, phrase, &mut hits)?;
     }
 
     let total = hits.len();
@@ -161,7 +274,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_quoted_phrases() {
+        let query = Query::parse("full \"disk is full\"").unwrap();
+        assert_eq!(query.terms.len(), 3);
+        assert_eq!(query.phrases, [[1, 2, 0]]);
+    }
+
+    #[test]
     fn rejects_a_query_without_terms() {
-        assert!(matches!(Query::parse("* --"), Err(Error::EmptyQuery)));
+        assert!(matches!(Query::parse("* -- \"\""), Err(Error::EmptyQuery)));
     }
 }
