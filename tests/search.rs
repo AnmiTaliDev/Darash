@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use darash::{Error, Index, Mode, Query, build, search, snippet};
+use darash::{BuildStats, Error, Index, Mode, Query, build, search, snippet};
 
 struct Fixture {
     directory: PathBuf,
@@ -21,9 +21,14 @@ impl Fixture {
         Self { directory }
     }
 
+    fn rebuild(&self, mode: Mode) -> BuildStats {
+        let output = self.directory.join("index");
+        build(&self.directory.join("data"), &output, mode, false).unwrap()
+    }
+
     fn index(&self, mode: Mode) -> Index {
         let output = self.directory.join("index");
-        build(&self.directory.join("data"), &output, mode).unwrap();
+        build(&self.directory.join("data"), &output, mode, false).unwrap();
         Index::open(&output).unwrap()
     }
 }
@@ -123,4 +128,58 @@ fn rejects_foreign_and_truncated_files() {
 
     fs::write(&output, b"not an index").unwrap();
     assert!(matches!(Index::open(&output), Err(Error::NotAnIndex)));
+}
+
+#[test]
+fn matches_phrases_in_order() {
+    let fixture = Fixture::new(
+        "phrases",
+        &[
+            ("a.txt", b"the disk\nfull of data, disk is full"),
+            ("b.txt", b"full disk"),
+        ],
+    );
+    let index = fixture.index(Mode::Files);
+
+    assert_eq!(paths(&index, "disk full").len(), 2);
+    assert_eq!(paths(&index, "\"full disk\""), ["b.txt"]);
+    assert_eq!(paths(&index, "\"disk full\""), ["a.txt"]);
+    assert_eq!(paths(&index, "\"is fu*\""), ["a.txt"]);
+    assert!(paths(&index, "\"data full\"").is_empty());
+}
+
+#[test]
+fn reuses_unchanged_files() {
+    let fixture = Fixture::new(
+        "incremental",
+        &[("a.txt", b"alpha one"), ("c.txt", b"gamma shared")],
+    );
+    assert_eq!(fixture.rebuild(Mode::Files).reused, 0);
+    assert_eq!(fixture.rebuild(Mode::Files).reused, 2);
+
+    let data = fixture.directory.join("data");
+    fs::write(data.join("b.txt"), "beta shared").unwrap();
+    fs::write(data.join("a.txt"), "alpha changed text").unwrap();
+    assert_eq!(fixture.rebuild(Mode::Files).reused, 1);
+
+    let index = Index::open(&fixture.directory.join("index")).unwrap();
+    assert_eq!(paths(&index, "\"alpha changed\""), ["a.txt"]);
+    assert_eq!(paths(&index, "shared"), ["b.txt", "c.txt"]);
+    assert_eq!(paths(&index, "\"gamma shared\""), ["c.txt"]);
+    assert!(paths(&index, "one").is_empty());
+
+    fs::remove_file(data.join("c.txt")).unwrap();
+    assert_eq!(fixture.rebuild(Mode::Files).reused, 2);
+    let index = Index::open(&fixture.directory.join("index")).unwrap();
+    assert!(paths(&index, "gamma").is_empty());
+}
+
+#[test]
+fn does_not_reuse_an_index_built_in_another_mode() {
+    let fixture = Fixture::new("modes", &[("a.txt", b"one\ntwo\n")]);
+    fixture.rebuild(Mode::Files);
+
+    let stats = fixture.rebuild(Mode::Lines);
+
+    assert_eq!((stats.reused, stats.documents), (0, 2));
 }
