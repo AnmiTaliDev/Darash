@@ -1,0 +1,18 @@
+[package]
+name = "darash"
+version = "0.1.0"
+edition = "2024"
+authors = ["AnmiTaliDev"]
+description = "Local full-text search engine for directories of text files"
+license = "AGPL-3.0-only"
+readme = "README.md"
+
+[dependencies]
+lexopt = "0.3.2"
+memmap2 = "0.9.12"
+rayon = "1.12.0"
+rustc-hash = "2.1.5"
+
+[profile.release]
+lto = true
+codegen-units = 1
