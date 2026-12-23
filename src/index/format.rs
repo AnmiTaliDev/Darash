@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub(crate) const MAGIC: [u8; 4] = *b"DRSH";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const HEADER_BYTES: usize = 48;
-pub(crate) const FILE_RECORD_BYTES: usize = 12;
+pub(crate) const VERSION: u32 = 2;
+pub(crate) const HEADER_BYTES: usize = 52;
+pub(crate) const FILE_RECORD_BYTES: usize = 28;
 pub(crate) const DOC_RECORD_BYTES: usize = 24;
-pub(crate) const TERM_RECORD_BYTES: usize = 32;
+pub(crate) const TERM_RECORD_BYTES: usize = 40;
 
 pub(crate) fn put_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());

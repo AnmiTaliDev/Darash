@@ -8,7 +8,7 @@ use std::path::Path;
 use memmap2::Mmap;
 
 use super::format::*;
-use crate::Error;
+use crate::{Error, Mode};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Document<'a> {
@@ -19,10 +19,24 @@ pub struct Document<'a> {
     pub tokens: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Posting {
+    pub document: u32,
+    pub frequency: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileEntry<'a> {
+    pub path: &'a str,
+    pub size: u64,
+    pub modified: u64,
+}
+
 pub struct Index {
     map: Mmap,
     documents: u32,
     total_tokens: u64,
+    mode: Mode,
     root: Range<usize>,
     files: Range<usize>,
     document_table: Range<usize>,
@@ -71,6 +85,8 @@ impl Index {
         let file_count = u64::from(u32_at(&map, 12)?);
         let term_count = u64::from(u32_at(&map, 16)?);
 
+        let mode = Mode::from_code(u32_at(&map, 48)?).ok_or(Error::Corrupt)?;
+
         let root = section(HEADER_BYTES, u32_at(&map, 20)?.into())?;
         let files = section(root.end, file_count * FILE_RECORD_BYTES as u64)?;
         let document_table = section(files.end, u64::from(documents) * DOC_RECORD_BYTES as u64)?;
@@ -84,6 +100,7 @@ impl Index {
         Ok(Self {
             documents,
             total_tokens: u64_at(&map, 24)?,
+            mode,
             root,
             files,
             document_table,
@@ -105,6 +122,10 @@ impl Index {
         self.documents
     }
 
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+
     pub(crate) fn average_tokens(&self) -> f32 {
         self.total_tokens as f32 / self.documents.max(1) as f32
     }
@@ -114,12 +135,8 @@ impl Index {
         let at = id as usize * DOC_RECORD_BYTES;
         let file = u32_at(table, at)?;
 
-        let files = &self.map[self.files.clone()];
-        let file_at = file as usize * FILE_RECORD_BYTES;
-        let path = self.string(u64_at(files, file_at)?, u32_at(files, file_at + 8)?)?;
-
         Ok(Document {
-            path: std::str::from_utf8(path).map_err(|_| Error::Corrupt)?,
+            path: self.file(file)?.path,
             line: u32_at(table, at + 4)?,
             offset: u64_at(table, at + 8)?,
             bytes: u32_at(table, at + 16)?,
@@ -127,15 +144,37 @@ impl Index {
         })
     }
 
+    pub(crate) fn file_count(&self) -> u32 {
+        (self.files.len() / FILE_RECORD_BYTES) as u32
+    }
+
+    pub(crate) fn file(&self, id: u32) -> Result<FileEntry<'_>, Error> {
+        let files = &self.map[self.files.clone()];
+        let at = id as usize * FILE_RECORD_BYTES;
+        let path = self.string(u64_at(files, at)?, u32_at(files, at + 8)?)?;
+        Ok(FileEntry {
+            path: std::str::from_utf8(path).map_err(|_| Error::Corrupt)?,
+            size: u64_at(files, at + 12)?,
+            modified: u64_at(files, at + 20)?,
+        })
+    }
+
+    pub(crate) fn document_file(&self, id: u32) -> Result<u32, Error> {
+        u32_at(
+            &self.map[self.document_table.clone()],
+            id as usize * DOC_RECORD_BYTES,
+        )
+    }
+
     fn string(&self, offset: u64, length: u32) -> Result<&[u8], Error> {
         slice(&self.map[self.strings.clone()], offset, length.into())
     }
 
-    fn term_count(&self) -> usize {
+    pub(crate) fn term_count(&self) -> usize {
         self.terms.len() / TERM_RECORD_BYTES
     }
 
-    fn term(&self, position: usize) -> Result<&[u8], Error> {
+    pub(crate) fn term(&self, position: usize) -> Result<&[u8], Error> {
         let table = &self.map[self.terms.clone()];
         let at = position * TERM_RECORD_BYTES;
         self.string(u64_at(table, at)?, u32_at(table, at + 8)?)
@@ -173,9 +212,9 @@ impl Index {
         Ok(start..end)
     }
 
-    pub(crate) fn postings(&self, position: usize) -> Result<Vec<(u32, u32)>, Error> {
+    pub(crate) fn postings(&self, term: usize) -> Result<Vec<Posting>, Error> {
         let table = &self.map[self.terms.clone()];
-        let at = position * TERM_RECORD_BYTES;
+        let at = term * TERM_RECORD_BYTES;
         let count = u32_at(table, at + 12)?;
         let mut bytes = slice(
             &self.map[self.postings.clone()],
@@ -195,8 +234,35 @@ impl Index {
             if document >= self.documents {
                 return Err(Error::Corrupt);
             }
-            list.push((document, frequency));
+            list.push(Posting {
+                document,
+                frequency,
+            });
         }
         Ok(list)
     }
+
+    pub(crate) fn positions(&self, term: usize) -> Result<&[u8], Error> {
+        let table = &self.map[self.terms.clone()];
+        let at = term * TERM_RECORD_BYTES;
+        let start = u64_at(table, at + 16)?
+            .checked_add(u64_at(table, at + 24)?)
+            .ok_or(Error::Corrupt)?;
+        slice(
+            &self.map[self.postings.clone()],
+            start,
+            u64_at(table, at + 32)?,
+        )
+    }
+}
+
+pub(crate) fn take_positions(input: &mut &[u8], count: u32) -> Result<Vec<u32>, Error> {
+    let mut positions = Vec::with_capacity((count as usize).min(input.len()));
+    let mut position = 0u32;
+    for _ in 0..count {
+        let delta = take_varint(input).ok_or(Error::Corrupt)?;
+        position = position.checked_add(delta).ok_or(Error::Corrupt)?;
+        positions.push(position);
+    }
+    Ok(positions)
 }
